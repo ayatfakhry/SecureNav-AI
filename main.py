@@ -1,462 +1,389 @@
 """
-visualization.py
-────────────────
-Publication-quality plots for SecureNav AI.
+main.py
+───────
+SecureNav AI — Full End-to-End Pipeline
 
-All functions accept pre-computed data structures and return
-Matplotlib Figure objects (or save directly).
-
-Plot catalogue
-──────────────
-  1. plot_signal_overview      – SNR / satellite count / PDOP time series
-  2. plot_confusion_matrix     – Annotated heatmap (raw + normalised)
-  3. plot_feature_importance   – Horizontal bar chart (RF feature importance)
-  4. plot_roc_curves           – Multi-class ROC / AUC overlay
-  5. plot_pca_scatter          – 2-D PCA projection coloured by class
-  6. plot_position_trajectory  – Lat/lon scatter per class
-  7. plot_model_comparison     – Grouped bar chart of accuracy/F1 per model
-  8. plot_anomaly_scores       – Time-series anomaly score with threshold line
-  9. save_dashboard            – Saves a multi-panel summary figure
+Steps
+─────
+  1.  Simulate clean GNSS data
+  2.  Inject spoofing, jamming, drift attacks
+  3.  Extract ML features
+  4.  Save synthetic dataset to data/
+  5.  Train Random Forest, SVM, MLP
+  6.  Cross-validate each model
+  7.  Evaluate on held-out test set
+  8.  Train Isolation Forest anomaly detector
+  9.  Generate ensemble threat scores
+  10. Run alert system on test set
+  11. Save all results and plots to results/
+  12. Print final comparison table
 """
 
+import sys
+import time
+import warnings
 import numpy as np
 import pandas as pd
-import matplotlib
-matplotlib.use("Agg")       # non-interactive backend for server / CI use
-import matplotlib.pyplot as plt
-import matplotlib.gridspec as gridspec
-from matplotlib.colors import LinearSegmentedColormap
-import seaborn as sns
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from sklearn.model_selection import train_test_split
 
-from sklearn.decomposition  import PCA
-from sklearn.preprocessing  import StandardScaler
+warnings.filterwarnings("ignore")
 
-from src.feature_extraction import FEATURE_COLUMNS, CLASS_NAMES
+# ── Project root on path ────────────────────────────────────────
+ROOT = Path(__file__).parent
+sys.path.insert(0, str(ROOT))
+
+from src.gnss_simulator     import GNSSSimulator, epochs_to_dataframe
+from src.spoofing_simulator import SpoofingSimulator
+from src.jamming_simulator  import JammingSimulator
+from src.drift_simulator    import DriftSimulator
+from src.feature_extraction import extract_features, FEATURE_COLUMNS, CLASS_NAMES
+from src.model_training     import (
+    build_random_forest, build_svm, build_mlp,
+    prepare_data, cross_validate_model, train_model,
+    save_model, get_feature_importances, ALL_MODELS,
+)
+from src.anomaly_detection  import (
+    fit_anomaly_detector_from_df, ensemble_anomaly_score,
+)
+from src.evaluation         import (
+    compute_metrics, compute_roc, summarise_cv,
+    compare_models, save_report,
+)
+from src.alert_system       import (
+    AlertGenerator, process_batch, print_alert_summary,
+)
+from src.visualization      import (
+    plot_signal_overview, plot_confusion_matrix,
+    plot_feature_importance, plot_roc_curves,
+    plot_pca_scatter, plot_position_trajectory,
+    plot_model_comparison, plot_anomaly_scores,
+    save_dashboard,
+)
 
 
 # ──────────────────────────────────────────────────────────────
-# Style
+# Configuration
 # ──────────────────────────────────────────────────────────────
-CLASS_COLORS = {
-    "NORMAL"   : "#2ecc71",
-    "SPOOFING" : "#e74c3c",
-    "JAMMING"  : "#f39c12",
-    "DRIFT"    : "#3498db",
+CFG = {
+    "n_epochs_per_class" : 2000,    # epochs generated per class
+    "test_size"          : 0.20,
+    "cv_folds"           : 5,
+    "seed"               : 42,
+    "data_dir"           : ROOT / "data",
+    "results_dir"        : ROOT / "results",
+    "models_dir"         : ROOT / "results" / "models",
+    "alert_log"          : ROOT / "results" / "alerts.json",
 }
 
-PALETTE = list(CLASS_COLORS.values())
-
-sns.set_theme(style="darkgrid", palette=PALETTE, font_scale=1.1)
-plt.rcParams.update({
-    "figure.facecolor" : "#0f1117",
-    "axes.facecolor"   : "#1a1d27",
-    "axes.edgecolor"   : "#3d4156",
-    "axes.labelcolor"  : "#c8cdd8",
-    "xtick.color"      : "#c8cdd8",
-    "ytick.color"      : "#c8cdd8",
-    "text.color"       : "#e0e4ef",
-    "grid.color"       : "#2a2e3e",
-    "grid.linewidth"   : 0.6,
-    "legend.facecolor" : "#1a1d27",
-    "legend.edgecolor" : "#3d4156",
-})
-
-OUTPUT_DIR = Path("results")
-OUTPUT_DIR.mkdir(exist_ok=True)
+for d in (CFG["data_dir"], CFG["results_dir"], CFG["models_dir"]):
+    d.mkdir(parents=True, exist_ok=True)
 
 
 # ──────────────────────────────────────────────────────────────
-# 1. Signal overview
+# Helpers
 # ──────────────────────────────────────────────────────────────
-def plot_signal_overview(
-    df         : pd.DataFrame,
-    max_epochs : int  = 500,
-    save_path  : Optional[Path] = None,
-) -> plt.Figure:
-    """Plot SNR mean, satellite count, and PDOP over time per class."""
-    sample = df.head(max_epochs).copy()
-    t      = np.arange(len(sample))
-    labels = sample["label"].values
+def _banner(msg: str) -> None:
+    width = 68
+    print(f"\n{'═'*width}")
+    print(f"  {msg}")
+    print(f"{'═'*width}")
 
-    fig, axes = plt.subplots(3, 1, figsize=(14, 9), sharex=True)
-    fig.suptitle("GNSS Signal Overview", fontsize=15, fontweight="bold", y=0.98)
 
-    metrics = [
-        ("snr_mean",       "SNR Mean (dB-Hz)", (0, 60)),
-        ("num_satellites", "Visible Satellites", (0, 16)),
-        ("pdop",           "PDOP",              (0, 25)),
-    ]
-
-    for ax, (col, ylabel, ylim) in zip(axes, metrics):
-        vals = sample[col].values
-        # Background shading per class
-        prev_label = labels[0]
-        start      = 0
-        for i, lbl in enumerate(labels):
-            if lbl != prev_label or i == len(labels) - 1:
-                ax.axvspan(start, i, alpha=0.12,
-                           color=CLASS_COLORS.get(prev_label, "#888"))
-                start      = i
-                prev_label = lbl
-
-        ax.plot(t, vals, lw=0.9, color="#c8cdd8", alpha=0.9)
-
-        # Coloured dots per class
-        for cls, col_hex in CLASS_COLORS.items():
-            mask = labels == cls
-            ax.scatter(t[mask], vals[mask], s=8, c=col_hex,
-                       label=cls, alpha=0.7, zorder=3)
-
-        ax.set_ylabel(ylabel, fontsize=10)
-        ax.set_ylim(ylim)
-
-    axes[-1].set_xlabel("Epoch Index", fontsize=10)
-
-    # Single legend
-    handles = [plt.Line2D([0], [0], marker='o', color='w',
-                          markerfacecolor=c, markersize=8, label=n)
-               for n, c in CLASS_COLORS.items()]
-    fig.legend(handles=handles, loc="upper right", ncol=4,
-               framealpha=0.9, fontsize=9)
-    fig.tight_layout()
-
-    _save(fig, save_path or OUTPUT_DIR / "signal_overview.png")
-    return fig
+def _step(n, msg: str) -> None:
+    label = f"{n:02d}" if isinstance(n, int) else str(n)
+    print(f"\n  [{label}] {msg}")
 
 
 # ──────────────────────────────────────────────────────────────
-# 2. Confusion matrix
+# STEP 1–2: Data generation
 # ──────────────────────────────────────────────────────────────
-def plot_confusion_matrix(
-    cm          : np.ndarray,
-    class_names : List[str]  = CLASS_NAMES,
-    normalised  : bool       = False,
-    title       : str        = "Confusion Matrix",
-    save_path   : Optional[Path] = None,
-) -> plt.Figure:
-    """Annotated heatmap confusion matrix."""
-    cmap = LinearSegmentedColormap.from_list(
-        "securenav", ["#1a1d27", "#1e3a5f", "#2980b9", "#27ae60"], N=256
+def generate_dataset(n: int, seed: int) -> pd.DataFrame:
+    _banner("DATA GENERATION")
+    n_each = n
+
+    # Normal
+    _step(1, f"Simulating {n_each} NORMAL epochs …")
+    sim_normal  = GNSSSimulator(seed=seed)
+    eps_normal  = sim_normal.generate_dataset(n_each)
+
+    # Spoofing
+    _step(2, f"Simulating {n_each} SPOOFING epochs …")
+    sim_base_s  = GNSSSimulator(seed=seed + 1)
+    base_s      = sim_base_s.generate_dataset(n_each)
+    spoofer     = SpoofingSimulator(mode="mixed", seed=seed + 10)
+    eps_spoof   = spoofer.generate_dataset(base_s)
+
+    # Jamming
+    _step(3, f"Simulating {n_each} JAMMING epochs …")
+    sim_base_j  = GNSSSimulator(seed=seed + 2)
+    base_j      = sim_base_j.generate_dataset(n_each)
+    jammer      = JammingSimulator(mode="mixed", seed=seed + 20)
+    eps_jam     = jammer.generate_dataset(base_j)
+
+    # Drift
+    _step(4, f"Simulating {n_each} DRIFT epochs …")
+    sim_base_d  = GNSSSimulator(seed=seed + 3)
+    base_d      = sim_base_d.generate_dataset(n_each)
+    drifter     = DriftSimulator(mode="mixed", seed=seed + 30)
+    eps_drift   = drifter.generate_dataset(base_d)
+
+    # Feature extraction
+    _step(5, "Extracting features …")
+    all_epochs = eps_normal + eps_spoof + eps_jam + eps_drift
+
+    df_feat = extract_features(all_epochs)
+
+    # Attach lat/lon/alt/timestamp from raw epochs for visualisation
+    raw_df = epochs_to_dataframe(all_epochs)
+    for col in ["lat", "lon", "alt", "timestamp"]:
+        if col in raw_df.columns and col not in df_feat.columns:
+            df_feat[col] = raw_df[col].values
+
+    print(f"      Dataset shape: {df_feat.shape}")
+    print(f"      Class balance:\n{df_feat['label'].value_counts().to_string()}")
+
+    path = CFG["data_dir"] / "gnss_dataset.csv"
+    df_feat.to_csv(path, index=False)
+    print(f"      Saved → {path}")
+
+    return df_feat
+
+
+# ──────────────────────────────────────────────────────────────
+# STEP 3: Train / evaluate models
+# ──────────────────────────────────────────────────────────────
+def train_and_evaluate(df: pd.DataFrame, seed: int):
+    _banner("MODEL TRAINING & EVALUATION")
+
+    X, y, le = prepare_data(df, seed=seed)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=CFG["test_size"], stratify=y, random_state=seed
+    )
+    print(f"\n  Train: {len(X_train):,}   Test: {len(X_test):,}")
+
+    pipelines = {
+        "random_forest": build_random_forest(seed=seed),
+        "svm"          : build_svm(seed=seed),
+        "mlp"          : build_mlp(seed=seed),
+    }
+
+    trained    = {}
+    cv_results = {}
+    metrics    = {}
+    roc_data   = {}
+
+    for name, pipe in pipelines.items():
+        _step("T", f"Cross-validating {name.upper()} (k={CFG['cv_folds']}) …")
+        t0 = time.time()
+        cv = cross_validate_model(pipe, X_train, y_train,
+                                  k=CFG["cv_folds"], seed=seed)
+        cv_results[name] = cv
+        cv_df = summarise_cv(cv, name)
+        print(f"      CV Accuracy : {cv['accuracy']['mean']:.4f} ± {cv['accuracy']['std']:.4f}")
+        print(f"      CV Macro F1 : {cv['f1_macro']['mean']:.4f} ± {cv['f1_macro']['std']:.4f}")
+
+        _step("T", f"Training {name.upper()} on full train set …")
+        pipe = train_model(pipe, X_train, y_train)
+        trained[name] = pipe
+        save_model(pipe, CFG["models_dir"] / f"{name}.joblib")
+
+        # Test set evaluation
+        y_pred = pipe.predict(X_test)
+        m = compute_metrics(y_pred=y_pred, y_true=y_test,
+                            class_names=le.classes_.tolist())
+        metrics[name] = m
+        print(f"      Test Accuracy: {m['accuracy']:.4f}   Macro F1: {m['macro_f1']:.4f}")
+        print(f"      Time: {time.time()-t0:.1f}s")
+
+        save_report(m, name, cv_df, CFG["results_dir"])
+
+        # ROC (needs predict_proba)
+        if hasattr(pipe, "predict_proba"):
+            y_prob = pipe.predict_proba(X_test)
+            roc_data[name] = compute_roc(y_test, y_prob,
+                                         class_names=le.classes_.tolist())
+
+    return trained, metrics, roc_data, cv_results, le, X_train, X_test, y_train, y_test
+
+
+# ──────────────────────────────────────────────────────────────
+# STEP 4: Anomaly detection
+# ──────────────────────────────────────────────────────────────
+def run_anomaly_detection(df: pd.DataFrame, X_test: np.ndarray,
+                          y_test: np.ndarray, le):
+    _banner("ANOMALY DETECTION  (Isolation Forest)")
+    _step(6, "Fitting Isolation Forest on NORMAL samples …")
+
+    detector = fit_anomaly_detector_from_df(df, seed=42)
+    scores   = detector.score_samples(X_test)
+    flags    = detector.predict(X_test)
+
+    n_anomalies = int(np.sum(flags == -1))
+    n_total     = len(flags)
+    print(f"      Anomalies detected: {n_anomalies} / {n_total}  ({n_anomalies/n_total*100:.1f}%)")
+
+    return detector, scores
+
+
+# ──────────────────────────────────────────────────────────────
+# STEP 5: Alerts
+# ──────────────────────────────────────────────────────────────
+def run_alerts(trained, metrics, detector, df_test, X_test,
+               y_test, anomaly_scores, le, best_model_name: str):
+    _banner("ALERT GENERATION")
+    _step(7, "Running alert system on test set …")
+
+    pipe      = trained[best_model_name]
+    y_pred    = pipe.predict(X_test)
+    y_prob    = pipe.predict_proba(X_test) if hasattr(pipe, "predict_proba") \
+                else np.eye(len(le.classes_))[y_pred]
+
+    ens_scores = ensemble_anomaly_score(y_prob, anomaly_scores,
+                                        normal_class_idx=list(le.classes_).index("NORMAL")
+                                        if "NORMAL" in le.classes_ else 0)
+
+    generator = AlertGenerator(
+        cooldown_s   = 0,     # no cooldown in batch evaluation
+        min_severity = "INFO",
+        log_path     = CFG["alert_log"],
     )
 
-    fig, ax = plt.subplots(figsize=(7, 6))
-    matrix  = cm.astype(float) / (cm.sum(axis=1, keepdims=True) + 1e-9) if normalised else cm
-    fmt     = ".2f" if normalised else "d"
-
-    sns.heatmap(
-        matrix,
-        annot        = True,
-        fmt          = fmt,
-        cmap         = cmap,
-        xticklabels  = class_names,
-        yticklabels  = class_names,
-        linewidths   = 0.5,
-        linecolor    = "#2a2e3e",
-        ax           = ax,
-        cbar_kws     = {"shrink": 0.8},
+    alerts = process_batch(
+        predictions     = y_pred,
+        probabilities   = y_prob,
+        anomaly_scores  = anomaly_scores,
+        ensemble_scores = ens_scores,
+        feature_df      = df_test.reset_index(drop=True),
+        class_names     = list(le.classes_),
+        generator       = generator,
+        verbose         = False,
     )
-    ax.set_title(f"{title}{'  (normalised)' if normalised else ''}", fontsize=13, pad=12)
-    ax.set_xlabel("Predicted Label", fontsize=10)
-    ax.set_ylabel("True Label", fontsize=10)
-    fig.tight_layout()
 
-    _save(fig, save_path or OUTPUT_DIR / f"confusion_matrix{'_norm' if normalised else ''}.png")
-    return fig
+    print_alert_summary(alerts)
+    return alerts, y_pred, y_prob, ens_scores
 
 
 # ──────────────────────────────────────────────────────────────
-# 3. Feature importance
+# STEP 6: Visualisations
 # ──────────────────────────────────────────────────────────────
-def plot_feature_importance(
-    importances : pd.Series,
-    top_n       : int = 20,
-    save_path   : Optional[Path] = None,
-) -> plt.Figure:
-    """Horizontal bar chart of top-N feature importances."""
-    top  = importances.head(top_n)
-    cmap = plt.cm.get_cmap("RdYlGn", len(top))
-    colors = [cmap(i / len(top)) for i in range(len(top))]
+def generate_plots(df, metrics, roc_data, trained, comparison_df,
+                   X_test, y_test, anomaly_scores, le):
+    _banner("VISUALISATION")
 
-    fig, ax = plt.subplots(figsize=(9, 7))
-    bars = ax.barh(top.index[::-1], top.values[::-1], color=colors[::-1], edgecolor="none")
+    _step(8, "Signal overview …")
+    plot_signal_overview(df, save_path=CFG["results_dir"] / "signal_overview.png")
 
-    ax.set_xlabel("Importance Score", fontsize=10)
-    ax.set_title("Top Feature Importances (Random Forest)", fontsize=13, pad=10)
-    ax.set_xlim(0, top.values.max() * 1.18)
+    _step(9, "Position trajectory …")
+    plot_position_trajectory(df, save_path=CFG["results_dir"] / "position_trajectory.png")
 
-    for bar, val in zip(bars, top.values[::-1]):
-        ax.text(bar.get_width() + top.values.max() * 0.01, bar.get_y() + bar.get_height() / 2,
-                f"{val:.4f}", va="center", fontsize=8)
-
-    fig.tight_layout()
-    _save(fig, save_path or OUTPUT_DIR / "feature_importance.png")
-    return fig
-
-
-# ──────────────────────────────────────────────────────────────
-# 4. ROC curves
-# ──────────────────────────────────────────────────────────────
-def plot_roc_curves(
-    roc_data    : Dict,
-    save_path   : Optional[Path] = None,
-) -> plt.Figure:
-    """One-vs-rest ROC curves for all classes."""
-    fig, ax = plt.subplots(figsize=(8, 6))
-
-    ax.plot([0, 1], [0, 1], "--", color="#555", lw=1, label="Random (AUC=0.50)")
-
-    for cls, data in roc_data.items():
-        color = CLASS_COLORS.get(cls, "#aaa")
-        ax.plot(data["fpr"], data["tpr"], lw=2, color=color,
-                label=f"{cls}  (AUC = {data['auc']:.4f})")
-
-    ax.set_xlabel("False Positive Rate", fontsize=10)
-    ax.set_ylabel("True Positive Rate", fontsize=10)
-    ax.set_title("ROC Curves — One-vs-Rest (Multi-class)", fontsize=13)
-    ax.legend(fontsize=9, loc="lower right")
-    ax.set_xlim([-0.01, 1.01])
-    ax.set_ylim([-0.01, 1.01])
-    fig.tight_layout()
-
-    _save(fig, save_path or OUTPUT_DIR / "roc_curves.png")
-    return fig
-
-
-# ──────────────────────────────────────────────────────────────
-# 5. PCA scatter
-# ──────────────────────────────────────────────────────────────
-def plot_pca_scatter(
-    X           : np.ndarray,
-    y_labels    : np.ndarray,
-    class_names : List[str]  = CLASS_NAMES,
-    save_path   : Optional[Path] = None,
-) -> plt.Figure:
-    """2-D PCA projection coloured by class label."""
-    scaler   = StandardScaler()
-    pca      = PCA(n_components=2, random_state=42)
-    X_scaled = scaler.fit_transform(X)
-    X_pca    = pca.fit_transform(X_scaled)
-
-    fig, ax  = plt.subplots(figsize=(9, 7))
-    for i, cls in enumerate(class_names):
-        if i >= len(class_names):
-            break
-        mask = y_labels == i
-        if not np.any(mask):
-            continue
-        ax.scatter(X_pca[mask, 0], X_pca[mask, 1],
-                   c=CLASS_COLORS.get(cls, "#aaa"),
-                   s=14, alpha=0.55, label=cls, edgecolors="none")
-
-    var_exp = pca.explained_variance_ratio_
-    ax.set_xlabel(f"PC1  ({var_exp[0]*100:.1f}% var)", fontsize=10)
-    ax.set_ylabel(f"PC2  ({var_exp[1]*100:.1f}% var)", fontsize=10)
-    ax.set_title("PCA Feature Space — Class Separation", fontsize=13)
-    ax.legend(fontsize=9, markerscale=2)
-    fig.tight_layout()
-
-    _save(fig, save_path or OUTPUT_DIR / "pca_scatter.png")
-    return fig
-
-
-# ──────────────────────────────────────────────────────────────
-# 6. Position trajectory
-# ──────────────────────────────────────────────────────────────
-def plot_position_trajectory(
-    df          : pd.DataFrame,
-    save_path   : Optional[Path] = None,
-) -> plt.Figure:
-    """Lat/Lon scatter coloured by label."""
-    fig, ax = plt.subplots(figsize=(9, 7))
-
-    for cls, color in CLASS_COLORS.items():
-        mask = df["label"] == cls
-        if not mask.any():
-            continue
-        ax.scatter(df.loc[mask, "lon"], df.loc[mask, "lat"],
-                   s=12, c=color, alpha=0.55, label=cls, edgecolors="none")
-
-    ax.set_xlabel("Longitude (°)", fontsize=10)
-    ax.set_ylabel("Latitude (°)",  fontsize=10)
-    ax.set_title("Position Trajectory by Class", fontsize=13)
-    ax.legend(fontsize=9, markerscale=2)
-    fig.tight_layout()
-
-    _save(fig, save_path or OUTPUT_DIR / "position_trajectory.png")
-    return fig
-
-
-# ──────────────────────────────────────────────────────────────
-# 7. Model comparison
-# ──────────────────────────────────────────────────────────────
-def plot_model_comparison(
-    comparison_df : pd.DataFrame,
-    save_path     : Optional[Path] = None,
-) -> plt.Figure:
-    """Grouped bar chart comparing model accuracy / F1."""
-    metrics = ["accuracy", "macro_f1", "weighted_f1", "macro_precision", "macro_recall"]
-    metrics = [m for m in metrics if m in comparison_df.columns]
-
-    n_models  = len(comparison_df)
-    n_metrics = len(metrics)
-    x         = np.arange(n_metrics)
-    width     = 0.22
-    offsets   = np.linspace(-(n_models - 1) / 2 * width, (n_models - 1) / 2 * width, n_models)
-
-    bar_colors = ["#3498db", "#e74c3c", "#2ecc71", "#f39c12"]
-    fig, ax    = plt.subplots(figsize=(11, 6))
-
-    for idx, (_, row) in enumerate(comparison_df.iterrows()):
-        vals = [row[m] for m in metrics]
-        bars = ax.bar(x + offsets[idx], vals, width,
-                      label=row["model"], color=bar_colors[idx % len(bar_colors)],
-                      alpha=0.85, edgecolor="none")
-        for bar, v in zip(bars, vals):
-            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.004,
-                    f"{v:.3f}", ha="center", va="bottom", fontsize=7.5)
-
-    ax.set_xticks(x)
-    ax.set_xticklabels([m.replace("_", "\n") for m in metrics], fontsize=9)
-    ax.set_ylim(0.5, 1.04)
-    ax.set_ylabel("Score", fontsize=10)
-    ax.set_title("Model Comparison", fontsize=13)
-    ax.legend(fontsize=9)
-    fig.tight_layout()
-
-    _save(fig, save_path or OUTPUT_DIR / "model_comparison.png")
-    return fig
-
-
-# ──────────────────────────────────────────────────────────────
-# 8. Anomaly scores
-# ──────────────────────────────────────────────────────────────
-def plot_anomaly_scores(
-    scores      : np.ndarray,
-    labels      : np.ndarray,
-    threshold   : float = 0.5,
-    max_epochs  : int   = 600,
-    save_path   : Optional[Path] = None,
-) -> plt.Figure:
-    """Time-series anomaly score with threshold and true-label colouring."""
-    n = min(len(scores), max_epochs)
-    t = np.arange(n)
-    s = scores[:n]
-    l = labels[:n]
-
-    fig, ax = plt.subplots(figsize=(14, 5))
-
-    # Background by true class
-    for cls, col in CLASS_COLORS.items():
-        mask = l == cls
-        ax.fill_between(t, 0, s, where=mask, alpha=0.35, color=col, label=cls)
-
-    ax.plot(t, s, lw=0.8, color="#c8cdd8", alpha=0.9, zorder=4)
-    ax.axhline(threshold, color="#e74c3c", lw=1.4, ls="--", label=f"Threshold={threshold}")
-
-    ax.set_xlabel("Epoch Index", fontsize=10)
-    ax.set_ylabel("Anomaly Score", fontsize=10)
-    ax.set_title("Isolation Forest Anomaly Score over Time", fontsize=13)
-    ax.set_ylim(0, 1.05)
-    ax.legend(fontsize=9, loc="upper left")
-    fig.tight_layout()
-
-    _save(fig, save_path or OUTPUT_DIR / "anomaly_scores.png")
-    return fig
-
-
-# ──────────────────────────────────────────────────────────────
-# 9. Dashboard (multi-panel)
-# ──────────────────────────────────────────────────────────────
-def save_dashboard(
-    df            : pd.DataFrame,
-    metrics_rf    : Dict,
-    importances   : pd.Series,
-    comparison_df : pd.DataFrame,
-    save_path     : Optional[Path] = None,
-) -> plt.Figure:
-    """
-    Generate a 2×3 summary dashboard and save as a single PNG.
-    """
-    fig = plt.figure(figsize=(20, 14))
-    fig.patch.set_facecolor("#0f1117")
-    fig.suptitle("SecureNav AI — Detection Dashboard", fontsize=18,
-                 fontweight="bold", color="#e0e4ef", y=0.98)
-
-    gs = gridspec.GridSpec(2, 3, figure=fig, hspace=0.45, wspace=0.35)
-
-    # ── Panel 1: Signal overview (SNR) ───────────────────────
-    ax1 = fig.add_subplot(gs[0, :2])
-    sample = df.head(400)
-    t      = np.arange(len(sample))
-    labels_s = sample["label"].values
-    for cls, color in CLASS_COLORS.items():
-        mask = labels_s == cls
-        ax1.scatter(t[mask], sample["snr_mean"].values[mask],
-                    s=10, c=color, alpha=0.7, label=cls)
-    ax1.set_title("SNR Mean over Time", fontsize=11)
-    ax1.set_xlabel("Epoch"); ax1.set_ylabel("SNR (dB-Hz)")
-    ax1.legend(fontsize=8, ncol=4)
-
-    # ── Panel 2: Confusion matrix ─────────────────────────────
-    ax2 = fig.add_subplot(gs[0, 2])
-    cm_norm = metrics_rf.get("confusion_matrix_norm", np.eye(4))
-    cmap = LinearSegmentedColormap.from_list("sn", ["#1a1d27", "#2980b9", "#27ae60"])
-    sns.heatmap(cm_norm, annot=True, fmt=".2f", cmap=cmap,
-                xticklabels=metrics_rf.get("class_names_present", CLASS_NAMES),
-                yticklabels=metrics_rf.get("class_names_present", CLASS_NAMES),
-                linewidths=0.4, ax=ax2, cbar=False)
-    ax2.set_title("Confusion Matrix (RF)", fontsize=11)
-    ax2.set_xlabel("Predicted"); ax2.set_ylabel("True")
-
-    # ── Panel 3: Feature importance ───────────────────────────
-    ax3 = fig.add_subplot(gs[1, 0])
-    top = importances.head(12) if len(importances) > 0 else pd.Series()
-    if len(top) > 0:
-        ax3.barh(top.index[::-1], top.values[::-1], color="#3498db", alpha=0.85)
-        ax3.set_title("Feature Importance (Top 12)", fontsize=11)
-        ax3.set_xlabel("Score")
-
-    # ── Panel 4: PCA ──────────────────────────────────────────
-    ax4 = fig.add_subplot(gs[1, 1])
-    from sklearn.decomposition import PCA as _PCA
-    from sklearn.preprocessing import StandardScaler as _SS
+    _step(10, "PCA scatter …")
     X_feat = df[FEATURE_COLUMNS].fillna(0).values
     y_int  = df["label"].map({c: i for i, c in enumerate(CLASS_NAMES)}).fillna(0).astype(int).values
-    X_pca  = _PCA(2, random_state=42).fit_transform(_SS().fit_transform(X_feat))
-    for i, cls in enumerate(CLASS_NAMES):
-        mask = y_int == i
-        if mask.any():
-            ax4.scatter(X_pca[mask, 0], X_pca[mask, 1],
-                        c=CLASS_COLORS[cls], s=8, alpha=0.5, label=cls)
-    ax4.set_title("PCA Feature Space", fontsize=11)
-    ax4.legend(fontsize=7, markerscale=2)
+    plot_pca_scatter(X_feat, y_int,
+                     save_path=CFG["results_dir"] / "pca_scatter.png")
 
-    # ── Panel 5: Model comparison ─────────────────────────────
-    ax5 = fig.add_subplot(gs[1, 2])
-    if comparison_df is not None and len(comparison_df) > 0:
-        colors_bar = ["#3498db", "#e74c3c", "#2ecc71"]
-        x_ = np.arange(len(comparison_df))
-        ax5.bar(x_, comparison_df["macro_f1"].values, color=colors_bar[:len(comparison_df)], alpha=0.85)
-        ax5.set_xticks(x_)
-        ax5.set_xticklabels(comparison_df["model"].values, fontsize=9)
-        for xi, v in zip(x_, comparison_df["macro_f1"].values):
-            ax5.text(xi, v + 0.004, f"{v:.3f}", ha="center", fontsize=9)
-        ax5.set_ylim(0.7, 1.02)
-        ax5.set_title("Macro F1 by Model", fontsize=11)
-        ax5.set_ylabel("Macro F1")
+    _step(11, "Confusion matrices …")
+    best = "random_forest"
+    cm = metrics[best]["confusion_matrix"]
+    plot_confusion_matrix(cm,
+                          class_names=metrics[best]["class_names_present"],
+                          save_path=CFG["results_dir"] / "confusion_matrix.png")
+    plot_confusion_matrix(cm,
+                          class_names=metrics[best]["class_names_present"],
+                          normalised=True,
+                          save_path=CFG["results_dir"] / "confusion_matrix_norm.png")
 
-    path = save_path or OUTPUT_DIR / "dashboard.png"
-    _save(fig, path)
-    return fig
+    _step(12, "Feature importance …")
+    imp = get_feature_importances(trained["random_forest"])
+    if not imp.empty:
+        plot_feature_importance(imp, save_path=CFG["results_dir"] / "feature_importance.png")
+
+    _step(13, "ROC curves …")
+    if "random_forest" in roc_data:
+        plot_roc_curves(roc_data["random_forest"],
+                        save_path=CFG["results_dir"] / "roc_curves.png")
+
+    _step(14, "Anomaly scores …")
+    y_labels_str = np.array([le.classes_[i] for i in y_test])
+    plot_anomaly_scores(anomaly_scores, y_labels_str,
+                        save_path=CFG["results_dir"] / "anomaly_scores.png")
+
+    _step(15, "Model comparison …")
+    plot_model_comparison(comparison_df,
+                          save_path=CFG["results_dir"] / "model_comparison.png")
+
+    _step(16, "Dashboard …")
+    imp_series = get_feature_importances(trained["random_forest"])
+    save_dashboard(df, metrics["random_forest"], imp_series, comparison_df,
+                   save_path=CFG["results_dir"] / "dashboard.png")
 
 
 # ──────────────────────────────────────────────────────────────
-# Internal helpers
+# STEP 7: Final comparison
 # ──────────────────────────────────────────────────────────────
-def _save(fig: plt.Figure, path: Path, dpi: int = 150) -> None:
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=dpi, bbox_inches="tight", facecolor=fig.get_facecolor())
-    plt.close(fig)
-    print(f"  [✓] Plot saved → {path}")
+def print_final_comparison(metrics: dict) -> pd.DataFrame:
+    _banner("FINAL MODEL COMPARISON")
+    comp = compare_models(metrics)
+    comp.to_csv(CFG["results_dir"] / "model_comparison.csv", index=False)
+
+    print(f"\n  {'Model':<20} {'Accuracy':>10} {'Macro F1':>10} {'Weighted F1':>12}")
+    print(f"  {'─'*55}")
+    for _, row in comp.iterrows():
+        marker = " ◀ best" if row.name == 0 else ""
+        print(f"  {row['model']:<20} {row['accuracy']:>10.4f} "
+              f"{row['macro_f1']:>10.4f} {row['weighted_f1']:>12.4f}{marker}")
+    return comp
+
+
+# ──────────────────────────────────────────────────────────────
+# Main
+# ──────────────────────────────────────────────────────────────
+def main():
+    t_start = time.time()
+    _banner("SecureNav AI — GNSS Spoofing & Jamming Detection")
+    print(f"  Config: {CFG['n_epochs_per_class']} epochs/class  |  "
+          f"test={CFG['test_size']}  |  seed={CFG['seed']}")
+
+    # 1. Generate
+    df = generate_dataset(CFG["n_epochs_per_class"], CFG["seed"])
+
+    # 2. Train + evaluate
+    (trained, metrics, roc_data, cv_results, le,
+     X_train, X_test, y_train, y_test) = train_and_evaluate(df, CFG["seed"])
+
+    # 3. Anomaly detection
+    detector, anomaly_scores = run_anomaly_detection(df, X_test, y_test, le)
+
+    # 4. Identify best model for alerts
+    comparison_df  = compare_models(metrics)
+    best_model_name = comparison_df.iloc[0]["model"]
+    print(f"\n  Best model: {best_model_name.upper()}")
+
+    # 5. Build test feature df (with lat/lon)
+    df_feat_full = df.copy()
+    n_test       = len(X_test)
+    df_test      = df_feat_full.tail(n_test).copy()
+
+    # 6. Alerts
+    alerts, y_pred, y_prob, ens_scores = run_alerts(
+        trained, metrics, detector, df_test,
+        X_test, y_test, anomaly_scores, le, best_model_name,
+    )
+
+    # 7. Plots
+    generate_plots(df, metrics, roc_data, trained, comparison_df,
+                   X_test, y_test, anomaly_scores, le)
+
+    # 8. Summary
+    comp = print_final_comparison(metrics)
+
+    elapsed = time.time() - t_start
+    _banner(f"Pipeline complete in {elapsed:.1f}s")
+    print(f"  Results saved to: {CFG['results_dir']}/")
+    print(f"  Models  saved to: {CFG['models_dir']}/")
+    print(f"  Alert log       : {CFG['alert_log']}\n")
+
+
+if __name__ == "__main__":
+    main()
